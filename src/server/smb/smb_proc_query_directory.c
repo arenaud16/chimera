@@ -25,6 +25,11 @@ chimera_smb_query_directory_status(enum chimera_vfs_error error_code)
     } /* switch */
 } /* chimera_smb_query_directory_status */
 
+static void
+chimera_smb_query_directory_readdir(
+    struct chimera_smb_request     *request,
+    struct chimera_vfs_open_handle *handle);
+
 void
 chimera_smb_query_directory_readdir_complete(
     enum chimera_vfs_error          error_code,
@@ -36,6 +41,41 @@ chimera_smb_query_directory_readdir_complete(
     void                           *private_data)
 {
     struct chimera_smb_request *request = private_data;
+
+    /* A readdir pass that put nothing in the reply is not the end of the
+     * directory unless the module says so.  A blocking module's pass holds
+     * only what fits its bounce buffer, so a run of entries this request
+     * drops on purpose -- hidden by access-based enumeration, or names with
+     * no UTF-16 form -- can fill a whole pass, and answering NO_MORE_FILES
+     * there would end the client's listing early.  Read the next pass
+     * instead, from the position the callback moved past the dropped
+     * entries.  Never resume from `cookie`: a blocking module returns it
+     * past the entry its bounce buffer had no room for, which the callback
+     * never saw.
+     *
+     * This cannot spin.  A pass that refused an entry (no room, or a
+     * RETURN_SINGLE_ENTRY reply that already holds one) ends the request as
+     * before.  So does a pass that dropped nothing, because it has not moved
+     * the position, and such a pass can come back empty without being at
+     * eof: a module may report eof only on a pass that returns no entries at
+     * all, entries the VFS pattern filter drops never reach this callback,
+     * and a proxy module such as vfs/nfs passes on the remote's eof page by
+     * page.  Re-reading from the same position would never end.
+     *
+     * The next pass runs on `handle`, the reference chimera_smb_query_directory
+     * took, never on open_file->handle: a CLOSE that arrives meanwhile
+     * detaches that field without waiting for this request.  The reply iov
+     * and the open_file reference carry over too; the last pass's completion
+     * releases all three.  No pass starts once the connection is gone: its
+     * session and tree may already serve another client. */
+    if (error_code == CHIMERA_VFS_OK && !eof &&
+        request->query_directory.output_length == 0 &&
+        !request->query_directory.refused &&
+        request->query_directory.skipped &&
+        !chimera_smb_compound_conn_gone(request->compound)) {
+        chimera_smb_query_directory_readdir(request, handle);
+        return;
+    }
 
     /* Drop the extra handle reference taken in chimera_smb_query_directory.  Do
      * this before releasing the open_file: once the readdir is done with the
@@ -86,6 +126,7 @@ chimera_smb_query_directory_readdir_callback(
     uint16_t                          namelen_padded;
     uint32_t                          file_index, expected_length;
     uint32_t                         *fname_len_field;
+    uint32_t                         *prev_last_file_offset;
     int                               name_utf16_len = 0;
     struct evpl_iovec_cursor          entry_cursor;
     struct chimera_smb_attrs          smb_attrs;
@@ -110,6 +151,9 @@ chimera_smb_query_directory_readdir_callback(
             &request->session_handle->session->cred, want);
 
         if ((got & want) != want) {
+            /* Step past it, so the next pass does not read it again. */
+            request->query_directory.open_file->position = cookie;
+            request->query_directory.skipped             = 1;
             return 0;
         }
     }
@@ -154,14 +198,17 @@ chimera_smb_query_directory_readdir_callback(
 
     if (request->query_directory.output_length + expected_length >
         request->query_directory.max_output_length) {
+        request->query_directory.refused = 1;
         return -1;
     }
 
     if (request->query_directory.output_length &&
         (request->query_directory.flags & SMB2_RETURN_SINGLE_ENTRY)) {
+        request->query_directory.refused = 1;
         return -1;
     }
 
+    prev_last_file_offset                     = request->query_directory.last_file_offset;
     request->query_directory.last_file_offset = (uint32_t *) ((char *) evpl_iovec_data(&request->query_directory.iov) +
                                                               request->query_directory.output_length);
 
@@ -197,7 +244,7 @@ chimera_smb_query_directory_readdir_callback(
                                                          name, namelen,
                                                          namebuf, namelen_padded);
             if (name_utf16_len < 0) {
-                return 0;
+                break;
             }
             *fname_len_field = (uint32_t) name_utf16_len;
 
@@ -224,7 +271,7 @@ chimera_smb_query_directory_readdir_callback(
                                                          name, namelen,
                                                          namebuf, namelen_padded);
             if (name_utf16_len < 0) {
-                return 0;
+                break;
             }
             *fname_len_field = (uint32_t) name_utf16_len;
 
@@ -244,7 +291,7 @@ chimera_smb_query_directory_readdir_callback(
                                                          name, namelen,
                                                          namebuf, namelen_padded);
             if (name_utf16_len < 0) {
-                return 0;
+                break;
             }
             *fname_len_field = (uint32_t) name_utf16_len;
 
@@ -269,7 +316,7 @@ chimera_smb_query_directory_readdir_callback(
                                                          name, namelen,
                                                          namebuf, namelen_padded);
             if (name_utf16_len < 0) {
-                return 0;
+                break;
             }
             *fname_len_field = (uint32_t) name_utf16_len;
 
@@ -298,7 +345,7 @@ chimera_smb_query_directory_readdir_callback(
                                                          name, namelen,
                                                          namebuf, namelen_padded);
             if (name_utf16_len < 0) {
-                return 0;
+                break;
             }
             *fname_len_field = (uint32_t) name_utf16_len;
 
@@ -325,7 +372,7 @@ chimera_smb_query_directory_readdir_callback(
                                                          name, namelen,
                                                          namebuf, namelen_padded);
             if (name_utf16_len < 0) {
-                return 0;
+                break;
             }
             *fname_len_field = (uint32_t) name_utf16_len;
 
@@ -341,6 +388,17 @@ chimera_smb_query_directory_readdir_callback(
             chimera_smb_abort("Unsupported info class %d", request->query_directory.info_class);
     } /* switch */
 
+    /* A name that cannot be converted to UTF-16 is dropped: nothing is added
+     * to the reply.  Point the marker back at the previous entry, so the
+     * completion ends the reply at the real last entry rather than at this
+     * abandoned slot past the end of the data. */
+    if (name_utf16_len < 0) {
+        request->query_directory.last_file_offset    = prev_last_file_offset;
+        request->query_directory.open_file->position = cookie;
+        request->query_directory.skipped             = 1;
+        return 0;
+    }
+
     request->query_directory.last_entry_end = (uint32_t) ((char *) namebuf -
                                                           (char *) evpl_iovec_data(&request->query_directory.iov)) +
         name_utf16_len;
@@ -350,6 +408,61 @@ chimera_smb_query_directory_readdir_callback(
 
     return 0;
 } /* chimera_smb_query_directory_readdir_callback */
+
+/* Read one VFS readdir pass from the open's saved position into the reply,
+ * on handle: the directory handle chimera_smb_query_directory took a
+ * reference on.  Called for the first pass of a request, and again from the
+ * completion for each further pass a request needs. */
+static void
+chimera_smb_query_directory_readdir(
+    struct chimera_smb_request     *request,
+    struct chimera_vfs_open_handle *handle)
+{
+    struct chimera_server_smb_thread *thread = request->compound->thread;
+    uint64_t                          readdir_mask;
+
+    readdir_mask = CHIMERA_VFS_ATTR_MASK_STAT | CHIMERA_VFS_ATTR_BTIME;
+
+    /* Only the info classes that carry an EaSize field pay for the per-entry EA
+     * enumeration; FILE_DIRECTORY/NAMES information do not. */
+    switch (request->query_directory.info_class) {
+        case SMB2_FILE_BOTH_DIRECTORY_INFORMATION:
+        case SMB2_FILE_FULL_DIRECTORY_INFORMATION:
+        case SMB2_FILE_ID_BOTH_DIRECTORY_INFORMATION:
+        case SMB2_FILE_ID_FULL_DIRECTORY_INFORMATION:
+            readdir_mask |= CHIMERA_VFS_ATTR_EA_SIZE;
+            break;
+        default:
+            break;
+    } /* switch */
+
+    /* Access-based enumeration needs each entry's ACL to decide visibility. */
+    if (request->tree && request->tree->share &&
+        request->tree->share->access_based_enum) {
+        readdir_mask |= CHIMERA_VFS_ATTR_ACL;
+    }
+
+    request->query_directory.refused = 0;
+    request->query_directory.skipped = 0;
+
+    chimera_vfs_readdir(
+        thread->vfs_thread,
+        &request->session_handle->session->cred,
+        handle,
+        readdir_mask,
+        0, /* dir_attr_mask */
+        request->query_directory.open_file->position,
+        0, /* verifier */
+        CHIMERA_VFS_READDIR_EMIT_DOT,
+        /* SMB search pattern: the VFS core applies the MS-FSA wildcard match so
+         * the backend stays oblivious; the readdir callback no longer filters. */
+        request->query_directory.pattern,
+        request->query_directory.pattern_length,
+        chimera_smb_query_directory_readdir_callback,
+        chimera_smb_query_directory_readdir_complete,
+        request
+        );
+} /* chimera_smb_query_directory_readdir */
 
 void
 chimera_smb_query_directory(struct chimera_smb_request *request)
@@ -502,44 +615,8 @@ chimera_smb_query_directory(struct chimera_smb_request *request)
         chimera_vfs_dup_handle(thread->vfs_thread, request->query_directory.open_file->handle);
     }
 
-    uint64_t readdir_mask = CHIMERA_VFS_ATTR_MASK_STAT | CHIMERA_VFS_ATTR_BTIME;
-
-    /* Only the info classes that carry an EaSize field pay for the per-entry EA
-     * enumeration; FILE_DIRECTORY/NAMES information do not. */
-    switch (request->query_directory.info_class) {
-        case SMB2_FILE_BOTH_DIRECTORY_INFORMATION:
-        case SMB2_FILE_FULL_DIRECTORY_INFORMATION:
-        case SMB2_FILE_ID_BOTH_DIRECTORY_INFORMATION:
-        case SMB2_FILE_ID_FULL_DIRECTORY_INFORMATION:
-            readdir_mask |= CHIMERA_VFS_ATTR_EA_SIZE;
-            break;
-        default:
-            break;
-    } /* switch */
-
-    /* Access-based enumeration needs each entry's ACL to decide visibility. */
-    if (request->tree && request->tree->share &&
-        request->tree->share->access_based_enum) {
-        readdir_mask |= CHIMERA_VFS_ATTR_ACL;
-    }
-
-    chimera_vfs_readdir(
-        thread->vfs_thread,
-        &request->session_handle->session->cred,
-        request->query_directory.open_file->handle,
-        readdir_mask,
-        0, /* dir_attr_mask */
-        request->query_directory.open_file->position,
-        0, /* verifier */
-        CHIMERA_VFS_READDIR_EMIT_DOT,
-        /* SMB search pattern: the VFS core applies the MS-FSA wildcard match so
-         * the backend stays oblivious; the callback below no longer filters. */
-        request->query_directory.pattern,
-        request->query_directory.pattern_length,
-        chimera_smb_query_directory_readdir_callback,
-        chimera_smb_query_directory_readdir_complete,
-        request
-        );
+    chimera_smb_query_directory_readdir(request,
+                                        request->query_directory.open_file->handle);
 } /* chimera_smb_query_directory */
 
 void

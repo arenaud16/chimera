@@ -403,6 +403,45 @@ if(CHIMERA_VFS_IO_URING)
         TIMEOUT 120)
 endif()
 
+# Directory-skip probe: QUERY_DIRECTORY drops the entries access-based
+# enumeration hides and the names it cannot convert to UTF-16, and a listing
+# must neither end early nor come back malformed when a whole readdir pass
+# holds nothing but such entries.  A blocking backend (linux, cairn) stages
+# each pass in a fixed-size bounce buffer, so a directory of a few hundred
+# entries takes several passes; memfs lists in one and is the control.  The
+# linux tree lives under $CHIMERA_MBT_SCRATCH as for the open-access probe,
+# and linux runs only the unconvertible-name case: its readdir carries no
+# ACL, so access-based enumeration hides every entry there.  cairn exits 77
+# (skip) where it is not built.
+add_executable(smb2_dir_skip_probe smb2_dir_skip_probe.c)
+target_include_directories(smb2_dir_skip_probe PRIVATE ${CMAKE_SOURCE_DIR}/src)
+target_link_libraries(smb2_dir_skip_probe chimera_server chimera_metrics chimera_crypto)
+
+add_test(NAME chimera/server/smb/mbt/dir_skip_probe_memfs
+    COMMAND $<TARGET_FILE:smb2_dir_skip_probe>)
+set_tests_properties(chimera/server/smb/mbt/dir_skip_probe_memfs PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_dir_skip_probe_memfs"
+    LABELS "functional;probe;smb_mbt;memfs"
+    TIMEOUT 300)
+
+if(CHIMERA_LINUX)
+    add_test(NAME chimera/server/smb/mbt/dir_skip_probe_linux
+        COMMAND $<TARGET_FILE:smb2_dir_skip_probe> -b linux)
+    set_tests_properties(chimera/server/smb/mbt/dir_skip_probe_linux PROPERTIES
+        ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_dir_skip_probe_linux"
+        LABELS "functional;probe;smb_mbt;linux"
+        SKIP_RETURN_CODE 77
+        TIMEOUT 300)
+endif()
+
+add_test(NAME chimera/server/smb/mbt/dir_skip_probe_cairn
+    COMMAND $<TARGET_FILE:smb2_dir_skip_probe> -b cairn)
+set_tests_properties(chimera/server/smb/mbt/dir_skip_probe_cairn PROPERTIES
+    ENVIRONMENT "CHIMERA_MBT_ARTIFACTS=smb2_dir_skip_probe_cairn"
+    LABELS "functional;probe;smb_mbt;cairn"
+    SKIP_RETURN_CODE 77
+    TIMEOUT 300)
+
 # Alternate-data-stream (ADS / named stream) probe: the whole named-stream
 # lifecycle the corpus never enables -- CREATE with the file:stream syntax,
 # independent stream WRITE/READ, FILE_STREAM_INFORMATION enumeration, and

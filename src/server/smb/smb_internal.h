@@ -1317,6 +1317,10 @@ struct chimera_smb_request {
             /* Where the last entry's name ends: the reply stops there, not at
              * the alignment padding that would precede a further entry. */
             uint32_t                      last_entry_end;
+            /* This readdir pass refused an entry: the reply had no room for it. */
+            uint8_t                       refused;
+            /* This readdir pass dropped an entry: hidden, or no UTF-16 name. */
+            uint8_t                       skipped;
             char                          pattern[SMB_FILENAME_MAX];
         } query_directory;
 
